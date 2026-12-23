@@ -14,7 +14,8 @@ import java.util.{Calendar, GregorianCalendar, TimeZone}
 import javax.mail._
 import javax.mail.internet.{MimeBodyPart, MimeMultipart}
 import javax.mail.search._
-import scala.util.{Failure, Success, Try}
+import scala.util.Using.Releasable
+import scala.util.{Failure, Success, Try, Using}
 
 class Fetcher {
 
@@ -22,7 +23,7 @@ class Fetcher {
 
   val logger = LoggerFactory.getLogger(classOf[Fetcher])
 
-  private def createAndTerm(subject: String): SearchTerm = new OrTerm(new AndTerm(Array(new SubjectTerm(""), Fetcher.UNSEENTERM)), Fetcher.SEENTERM)
+  private def createAndTerm: SearchTerm = new OrTerm(new AndTerm(Array(new SubjectTerm(""), Fetcher.UNSEENTERM)), Fetcher.SEENTERM)
 
   private def persistenceFileName(tenant: String, m: Message) = {
     val receiveDate = new GregorianCalendar(TimeZone.getTimeZone("Europe/Vienna"))
@@ -60,13 +61,12 @@ class Fetcher {
     store
   }
 
-  def fetch(searchTerm: String, distributeMessage: MailContent => Unit)(implicit ctx: FetcherContext): Unit = {
-    val store = getStore(ctx.session)
-    closing(if (store.isConnected) store.close()) {
+  def fetch(distributeMessage: MailContent => Unit)(implicit ctx: FetcherContext): Unit = {
+    Using.resource(getStore(ctx.session)) { store =>
       val inbox = store.getFolder("Inbox")
       inbox.open(Folder.READ_WRITE)
-      closing(if (inbox.isOpen) inbox.close(true)) {
-        val messages = inbox.search(createAndTerm(searchTerm))
+      Using.resource(inbox) { inbox =>
+        val messages = inbox.search(createAndTerm)
         logger.info(s"[${ctx.tenant}] Emails found ${messages.length}")
 
         persist(ctx.tenant, messages).toList.foreach(m => buildMessage(m) match {
@@ -97,28 +97,23 @@ class Fetcher {
     case _ => List.empty
   }
 
+  private def errorDocument(text: String): EbMsMessage = EbMsMessage(
+    messageCode = EbMsMessageType.ERROR_MESSAGE,
+    messageCodeVersion = Some("01.00"),
+    conversationId = "1",
+    messageId = None,
+    sender = "",
+    receiver = "",
+    errorMessage = Some(text))
+
   def buildMessage(m: Message): Try[Tuple2[Message, Option[MailContent]]] = {
     Try {
       parseSubject(m.getSubject) match {
         case Some(("ERROR", "", "")) =>
           (m, Some(ErrorMessage(m.getHeader("Message-ID").toList.head, "ERROR",
             withAttachement(m).take(1).map(body => scala.xml.XML.load(body.getInputStream)) match {
-              case List(x) => EbMsMessage(
-                messageCode = EbMsMessageType.ERROR_MESSAGE,
-                messageCodeVersion = Some("01.00"),
-                conversationId = "1",
-                messageId = None,
-                sender = "",
-                receiver = "",
-                errorMessage = Some((x \ "ReasonText").text))
-              case _ => EbMsMessage(
-                messageCode = EbMsMessageType.ERROR_MESSAGE,
-                messageCodeVersion = Some("01.00"),
-                conversationId = "1",
-                messageId = None,
-                sender = "",
-                receiver = "",
-                errorMessage = Some(s"No Attachment for ERROR Mail. Subject: ${m.getSubject}"))
+              case List(x) => errorDocument((x \ "ReasonText").text)
+              case _ => errorDocument(s"No Attachment for ERROR Mail. Subject: ${m.getSubject}")
             }
           )))
         case Some((protocol, version, messageId)) =>
@@ -133,15 +128,7 @@ class Fetcher {
             )))
             case _ => (m, Some(ErrorMessage(
               m.getHeader("Message-ID").toList.head,
-              "ERROR", EbMsMessage(
-                messageCode = EbMsMessageType.ERROR_MESSAGE,
-                messageCodeVersion = Some("01.00"),
-                conversationId = "1",
-                messageId = None,
-                sender = "",
-                receiver = "",
-                errorMessage = Some(s"No Attachment in Mail with Subject ${m.getSubject}")
-              )
+              "ERROR", errorDocument(s"No Attachment in Mail with Subject ${m.getSubject}")
             )))
           }
         case _ => (m, None)
@@ -189,18 +176,10 @@ object Fetcher {
 
   def apply() = new Fetcher()
 
-  /**
-   * Runs `body`, then `close`. When `body` failed, a failing `close` does not replace its exception (that one is
-   * logged by the caller); it is attached as suppressed.
-   */
-  def closing[T](close: => Unit)(body: => T): T = {
-    var failed: Throwable = null
-    try body
-    catch { case e: Throwable => failed = e; throw e }
-    finally
-      try close
-      catch { case c: Exception if failed != null => failed.addSuppressed(c) }
-  }
+  // for Using.resource in fetch: close only what is still open. When the fetch failed, a failing close is
+  // attached to the fetch's exception as suppressed (Using's rule), so the caller logs the fetch failure.
+  private[mailer] implicit val storeReleasable: Releasable[Store] = store => if (store.isConnected) store.close()
+  private[mailer] implicit val folderReleasable: Releasable[Folder] = folder => if (folder.isOpen) folder.close(true)
 
   private val MessageIdShape = "[A-Za-z0-9._:-]{1,128}".r
 
