@@ -1,7 +1,7 @@
 package at.energydash.domain.eda
 
-import at.energydash.domain.eda.MessageHelper.{getNow, getProcessDate}
 import at.energydash.domain.enums.{EbMsMessageType, MeterDirectionType}
+import at.energydash.testsupport.SendingDay.beTheSendingDay
 import at.energydash.domain.{EbMsMessage, Meter, XmlParseHandler}
 import io.circe.generic.auto._
 import io.circe.parser.decode
@@ -30,7 +30,7 @@ class CMRequestOnlineRegistrationSpec extends AnyWordSpecLike with Matchers with
       (node \ "ProcessDirectory" \ "MeteringPoint").text shouldBe "AT0030000000000000000000000655856"
       (node \ "ProcessDirectory" \ "CMRequest" \ "ECID").text shouldBe "AT00300000000RC100181000000956509"
       (node \ "ProcessDirectory" \ "CMRequest" \ "EnergyDirection").text shouldBe MeterDirectionType.CONSUMPTION.toString
-      (node \ "ProcessDirectory" \ "ProcessDate").text should (equal(getNow().toString) or equal(getProcessDate)) // tomorrow; today if the run crossed midnight
+      (node \ "ProcessDirectory" \ "ProcessDate").text should beTheSendingDay
     }
 
     "build 02.10 XML File" in {
@@ -48,7 +48,7 @@ class CMRequestOnlineRegistrationSpec extends AnyWordSpecLike with Matchers with
       (node \ "ProcessDirectory" \ "MeteringPoint").text shouldBe "AT0030000000000000000000000655856"
       (node \ "ProcessDirectory" \ "CMRequest" \ "ECID").text shouldBe "AT00300000000RC100181000000956509"
       (node \ "ProcessDirectory" \ "CMRequest" \ "EnergyDirection").text shouldBe MeterDirectionType.CONSUMPTION.toString
-      (node \ "ProcessDirectory" \ "ProcessDate").text should (equal(getNow().toString) or equal(getProcessDate)) // tomorrow; today if the run crossed midnight
+      (node \ "ProcessDirectory" \ "ProcessDate").text should beTheSendingDay
     }
 
     "build from JsonFile" in {
@@ -182,7 +182,23 @@ class CMRequestOnlineRegistrationSpec extends AnyWordSpecLike with Matchers with
     CMRequestRegistrationOnline(msg).getVersion().isFailure shouldBe true
   }
 
-  "ECON 02.40 — offenes Ende DateTo ist 2099-12-31" in {
+  "ECON 02.40 — ProcessDate is the sending day, DateFrom the requested start (platform#273)" in {
+    // EC_REQ_ONL 2.29: ProcessDate "immer mit dem Anfragedatum" — no relation to DateFrom
+    val msg = EbMsMessage(
+      conversationId = "AT003000202310051506076450000003761",
+      requestId = Some("5JWLV5Z3"),
+      messageId = Some("RC100130202310051506080740000003762"),
+      sender = "RC100130", receiver = "AT003000", messageCode = EbMsMessageType.ONLINE_REG_INIT, messageCodeVersion = Some("02.40"),
+      meter = Some(Meter("AT0030000000000000000000000655856", Some(MeterDirectionType.CONSUMPTION),
+        from = Some(new java.util.Date(1799794800000L)))), // 2027-01-13 00:00 Europe/Vienna
+      ecId = Some("AT00300000000RC100130000000952832"))
+
+    val node = CMRequestRegistrationOnline(msg).getVersion().get.toXML
+    (node \ "ProcessDirectory" \ "ProcessDate").text should beTheSendingDay
+    (node \\ "DateFrom").text shouldBe "2027-01-13"
+  }
+
+  "ECON 02.40 — no DateTo (EC_REQ_ONL 3: Bis-Datum darf nicht befüllt werden, platform#275)" in {
     val msg = EbMsMessage(
       conversationId = "AT003000202310051506076450000003761",
       requestId = Some("5JWLV5Z3"),
@@ -191,6 +207,7 @@ class CMRequestOnlineRegistrationSpec extends AnyWordSpecLike with Matchers with
       meter = Some(Meter("AT0030000000000000000000000655856", Some(MeterDirectionType.CONSUMPTION))), ecId = Some("AT00300000000RC100130000000952832"))
 
     val node = CMRequestRegistrationOnline(msg).getVersion().get.toXML
-    (node \\ "DateTo").text shouldBe "2099-12-31"
+    (node \\ "DateTo") shouldBe empty
+    (node \\ "DateFrom").text should not be empty
   }
 }

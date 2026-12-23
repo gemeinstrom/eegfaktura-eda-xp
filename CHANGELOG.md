@@ -6,13 +6,120 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 versioning follows the deployment release tags. Detailed diffs stay in the `git log`;
 this changelog highlights the changes relevant for overview and operations.
 
+Changes that are merged but not released yet are in `changelog.d/` (one file per pull request, see its
+README); the release moves them here.
+
 ## [Unreleased]
+
+### Changed
+- **CI: the security scan restores the sbt cache** (shared `security-scan.yml`, synced from eegfaktura-testbench). Its
+  "Build dependencies" job started sbt without a cache and fetched sbt and the build's plugins from Maven Central on every
+  run (HTTP 429 in eda-xp on 2026-12-06); it now restores the repository's sbt cache, read only. The m2 cache key also
+  follows `project/build.properties` and `project/*.scala` (W-261028-mm7). Without `build.sbt` nothing changes.
+- **CI: the security scan also runs for a commit that changes only the CHANGELOG** (shared `security-scan.yml`).
+  Such a commit skipped the whole scan, the secret scan included, and the next push's range starts after it; release
+  commits still build no image (`rolling-release.yml`). The scan results kept for the CI report now carry the line numbers
+  of misconfigurations (W-261207-mm2) and no scan metadata; the secrets summary names the range step's outcome.
+- **CI: the sbt cache also holds the unit job's classpath.** Under coverage scoverage's `scala-xml` 2.4.0 evicts the
+  project's 2.3.0, so the cache the full suite saves lacked the 2.3.0 jar and every unit run fetched it from Maven
+  Central (HTTP 429 on 2026-12-06). The full suite now runs `update` without coverage first.
+- **CI: only the full test suite saves the sbt cache** (platform#298). The unit and the full job shared
+  setup-java's sbt cache, and the job that finished first saved it; when that was the unit job the coverage packages
+  were missing, and every full run fetched them again from Maven Central (HTTP 429 turned a run red before any test).
+  Now the full suite saves the cache and the unit job only restores it; a changed build file falls back to the last
+  cache instead of downloading everything. The JDK cache stays on.
+
+## [1.7.0] – 2026-12-06
+
+### Fixed
+- **MQTT stream ends with its actor; flaky tests stabilised** (platform#298, tracking eda-xp 261203-mm1 / 261205-mm3): the
+  stream of `MqttSystem` and its Paho client outlived the actor when it was stopped or restarted, kept reconnecting under the
+  fixed client id `eda2mqtt-client-messages` and, with the broker dropping the older client of an id, knocked other clients
+  off every ~1.3 s. The left-over clients came from stopping and restarting `MqttSystem` in the tests; in production the
+  actor restarts only after its stream has failed, and that client is already gone. In production only two things change:
+  the stream is ended when the actor stops (shutdown), and the client id is a parameter of `MqttConfig` (default
+  unchanged). Unchanged: restart backoff, topics, QoS and session settings.
+  Tests: every `MqttSystem` has its own client id, the test broker takes a free port per use and fails a spec when a
+  client id connects while its session is still open (takeover guard); new `MqttSystemLifecycleSpec`.
+- **Summer-time offset in the ANFORDERUNG_PT and ANFORDERUNG_ECP time window** (tracking eda-xp 261205-mm2 #4): `DateTimeFrom` /
+  `DateTimeTo` carry `+02:00` in summer; the offset was always `+01:00`, so a summer request named an instant one hour later
+  than intended. The date and time text is unchanged and winter requests are unchanged (seconds are now always `00`, as
+  `ct:DateTimeU` requires). Visible to grid operators.
+
+### Changed
+- **Test mode off in the bundled configuration** (tracking eda-xp 261205-mm2 #12): the built-in `application.conf` no longer has
+  `epmsmail.mail.test.enable = true` but `false`, as in `reference.conf`; without it every outbound mail went to the test
+  receiver instead of the grid operator. Deployments with their own configuration are unaffected.
+- **Code quality, December review** (tracking eda-xp 261205-mm1-1, -2, -3, -4, -5, -6, -7, -8, -10; no change to MQTT
+  payloads, XML output, Ponton calls or the database schema): the CMRequest builders 01p20/01p21/01p30 share their
+  field values; `EcTypeEnum` holds the EDA ECType code for both ECMPList builders; the mail fetch closes store and
+  inbox with `Using.resource`; `Db` is a `Pool` whose package-private constructor is the test seam, instead of a
+  test-only parameter; the bundled `application.conf` no longer repeats the Slick pool of `reference.conf` (the
+  resolved settings are unchanged). Tests: no fixed 300 ms window for "nothing sent", one sending-day matcher,
+  mailbox clean-up in `finally`, no assertions on message wording.
+- **Tests** (tracking eda-xp 261205-mm3): `RobustnessBrokerSpec` R3 sends through the graph's own MQTT client instead of a
+  second `MqttSystem` with the same client id, which could evict the first; no production change.
+
+- **Code quality, full review December** (tracking eda-xp 261205-mm2-2, -5 to -9, -13 to -18, -20, -22 to -24; no change to
+  MQTT topics or payloads, EDA XML, the SOAP call to Ponton, database writes or mail handling): the outbound
+  builders share the routing header and document mode; `register` is `update`; the repository traits with one
+  implementation, the `TenantProvider` double `Try`, the second MQTT config class and unused definitions are gone;
+  the Ponton route answers through one helper; `pekko-http-circe` and the dead `repo.typesafe.com` resolver left
+  `build.sbt`. Tests: short injected MQTT restart backoff, free ports for Ponton/HTTP/gRPC, no JVM-wide mail
+  provider, one setup in `MqttRequestStreamSpec`, a marker instead of fixed "nothing published" windows.
+
+### Fixed
+- **Registration abort without community id** (tracking eda-xp 261205-mm4, with eegfaktura-backend#191): a registration aborted by the grid operator (ABBRUCH_ECON/ABBRUCH_ECOF) now carries
+  the community id to the backend, also when the stored conversation is missing (fallback from `base.eeg`). The merge list
+  named the ANSWER types twice and missed the two ABORT types; one shared set of the registration answer types now
+  serves the merge and the ecId fallback. Setting the metering point to rejected needs the backend change; deploy the
+  backend first or together. Before that, an abort with community id only adds a history entry.
+  Metering points that are already stuck in PENDING from earlier aborts are not corrected automatically. For a GEA whose
+  tenants all carry a suffix (`GCxxxxxx-00n`), the ecId comes only from the stored registration conversation; the
+  fallback by receiver RC number finds no community, the same as for the other answer types.
+
+## [1.6.2] – 2026-12-03
+
+### Security
+- **Jackson 2.21.9** (published 2026-11-24; from 2.21.7): fixes CVE-2026-110879 in jackson-databind (fixed since
+  2.21.8). Raised together: jackson-core, -databind, -dataformat-cbor, -dataformat-toml, -datatype-jdk8,
+  -datatype-jsr310, -module-parameter-names, -module-scala; jackson-annotations stays 2.21. Jackson comes in through
+  pekko-serialization-jackson and flyway-core; the pins in `build.sbt` keep every module on one version.
+
+## [1.6.1] – 2026-11-28
+
+### Fixed
+- **Registration requests carry the sending day as `ProcessDate`** (platform#273, tracking eda-xp 261126-mm1 —
+  behaviour towards the grid operator changes): `ANFORDERUNG_ECON` and `ANFORDERUNG_ECOF` (CMRequest 01p20, 01p21,
+  01p30) used to set `ProcessDate` to tomorrow. EC_REQ_ONL and EC_REQ_OFF (version 3, valid since 05.10.2026; already in
+  2.29/2.19) say it is "immer mit dem Anfragedatum (Erstellung der Marktnachricht durch den Sender) zu befüllen", and
+  the rejection knows code 82 "Prozessdatum falsch". `DateFrom` is unchanged. The other messages that use
+  `getProcessDate` (CPRequest, ECMPList, GCRequest) are unchanged.
+- **Registration requests no longer carry a `DateTo`** (platform#275, tracking eda-xp 261126-mm2 — behaviour towards
+  the grid operator changes): `ANFORDERUNG_ECON` and `ANFORDERUNG_ECOF` (CMRequest 01p20, 01p21, 01p30) sent
+  `DateTo = 2099-12-31`. EC_REQ_ONL version 3 (and the same sentence in EC_REQ_OFF version 3), valid since 05.10.2026:
+  "Das im Schema als optionales Feld definierte Bis-Datum darf im Prozess EC_REQ_ONL nicht befüllt werden." The field
+  is optional in the schemas; `DateFrom` and `ProcessDate` are unchanged.
+
+## [1.6.0] – 2026-11-11
 
 ### Changed
 - **CI: no image build for a commit that only changes `CHANGELOG.md`** (platform#239): pushes and pull requests whose
   only change is the CHANGELOG, such as the release PR, skip the image build and the checks (PR checks, security
   scan, Snyk Code; the weekly schedules still run). Tag pushes still build. A release promotes
   the image of the last commit before the release PR; it has the same content.
+- **A revoke's free-text reason goes to the grid operator with ReasonKey 0** (`AUFHEBUNG_CCMS`; user decision
+  2026-10-30, tracking: revoke reason (2026-10-30) — behaviour towards the grid operator changes). CMRevoke 01p10
+  (label 01.30) defines `Reason` as "Grund der Beendigung für ReasonKey 0"; eda-xp now sends `ReasonKey` 0 together
+  with the `reason` from `eda/request`, and neither element without one. Before, `ReasonKey` was copied from the MQTT
+  field `reasonKey`, which the backend never sends. CMRevoke 01p00 (labels 01.02, 01.10) has no `ReasonKey`: `Reason`
+  only. Both builders share one cleaning step, the same as the backend's: control characters and every kind of white
+  space (also U+00A0) become one space, format characters (U+200B, U+FEFF, U+202E …) and characters XML 1.0 does not
+  allow (U+FFFE, U+FFFF, lone surrogates) are dropped, the ends are trimmed, blank means no reason; a reason still
+  longer than 50 characters is dropped with a
+  warning naming only the message id, so no document outside the schema is sent (the backend refuses such a reason
+  with 400 already). The reason arrives once eegfaktura/eegfaktura-backend#127 and eegfaktura/eegfaktura-web#245 are
+  deployed. It is also kept in eda-xp's conversation store and, through the echo, in the backend's EDA history.
 
 ## [1.5.0] – 2026-11-06
 
